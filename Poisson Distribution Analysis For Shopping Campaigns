@@ -1,0 +1,597 @@
+/**
+ * Google Ads Script: Poisson Distribution Analysis for Shopping Campaigns
+ * 
+ * This script analyzes conversion patterns for Shopping products using Poisson distribution
+ * to identify consistent performers and outputs recommendations to a Google Sheet.
+ * 
+ * @version: 2.0 (Production Version)
+ */
+
+// Configuration
+const SPREADSHEET_URL = 'YOUR SPREADSHEET URL HERE';
+const DAYS_TO_ANALYZE = 30;
+const MIN_TOTAL_CONVERSIONS = 1;
+const POISSON_RATIO_MIN = 0.5;
+const POISSON_RATIO_MAX = 2.0;
+
+// Thresholds
+const THRESHOLDS = {
+  STRONG_BUY: 0.3,      // 9+ conversions/month
+  MEDIUM_BUY: 0.15,     // 4.5+ conversions/month  
+  LOW_BUY: 0.067,       // 2+ conversions/month
+  ULTRA_CONSISTENT: 0.067,
+  VOLATILE_HIGH: 0.3,
+  REMOVE: 0.017         // <0.5 conversions/month
+};
+
+function main() {
+  console.log('Starting Poisson Distribution Analysis for Shopping Campaigns...');
+  
+  try {
+    const spreadsheet = SpreadsheetApp.openByUrl(SPREADSHEET_URL);
+    const conversionData = collectConversionData();
+    const analysisResults = performPoissonAnalysis(conversionData);
+    outputToGoogleSheets(spreadsheet, analysisResults);
+    
+    console.log('Analysis complete! Results have been written to the spreadsheet.');
+    
+  } catch (error) {
+    console.error('Error during analysis:', error);
+    throw error;
+  }
+}
+
+/**
+ * Collect conversion data from Shopping campaigns
+ */
+function collectConversionData() {
+  console.log('Collecting conversion data...');
+  
+  const endDate = new Date();
+  const startDate = new Date();
+  startDate.setDate(endDate.getDate() - DAYS_TO_ANALYZE);
+  
+  const formattedStartDate = Utilities.formatDate(startDate, AdsApp.currentAccount().getTimeZone(), 'yyyyMMdd');
+  const formattedEndDate = Utilities.formatDate(endDate, AdsApp.currentAccount().getTimeZone(), 'yyyyMMdd');
+  
+  console.log(`Date range: ${formattedStartDate} to ${formattedEndDate}`);
+  
+  const productData = {};
+  
+  const query = `
+    SELECT
+      segments.product_item_id,
+      segments.product_title,
+      segments.date,
+      metrics.conversions,
+      metrics.conversions_value,
+      metrics.cost_micros,
+      metrics.clicks,
+      metrics.impressions,
+      campaign.name
+    FROM
+      shopping_performance_view
+    WHERE
+      segments.date BETWEEN "${formattedStartDate}" AND "${formattedEndDate}"
+      AND metrics.conversions > 0
+    ORDER BY
+      segments.product_item_id, segments.date
+  `;
+  
+  try {
+    const report = AdsApp.report(query);
+    const rows = report.rows();
+    
+    let rowCount = 0;
+    
+    while (rows.hasNext()) {
+      const row = rows.next();
+      rowCount++;
+      
+      // Extract data
+      const productId = row['segments.product_item_id'] ? row['segments.product_item_id'].toString() : 'Unknown';
+      const productTitle = row['segments.product_title'] ? row['segments.product_title'].toString() : 'Untitled';
+      const rawDate = row['segments.date'];
+      const conversions = parseFloat(row['metrics.conversions'] || 0);
+      
+      // Handle date formatting
+      let dateKey = '';
+      
+      if (rawDate) {
+        const dateStr = rawDate.toString();
+        
+        // Check if date is already in YYYYMMDD format
+        if (/^\d{8}$/.test(dateStr)) {
+          dateKey = dateStr;
+        } 
+        // Check if date is in YYYY-MM-DD format
+        else if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+          dateKey = dateStr.replace(/-/g, '');
+        }
+        // Try parsing as Date object
+        else {
+          try {
+            const dateObj = new Date(dateStr);
+            if (!isNaN(dateObj.getTime())) {
+              dateKey = Utilities.formatDate(dateObj, AdsApp.currentAccount().getTimeZone(), 'yyyyMMdd');
+            }
+          } catch (e) {
+            // Use end date as fallback
+            dateKey = formattedEndDate;
+          }
+        }
+      }
+      
+      // Default to end date if still no valid date
+      if (!dateKey) {
+        dateKey = formattedEndDate;
+      }
+      
+      // Initialize product if needed
+      if (!productData[productId]) {
+        productData[productId] = {
+          productId: productId,
+          productTitle: productTitle.substring(0, 100),
+          campaignName: row['campaign.name'] || '',
+          dailyData: {},
+          totalConversions: 0,
+          totalValue: 0,
+          totalCost: 0,
+          totalClicks: 0,
+          totalImpressions: 0
+        };
+      }
+      
+      // Store the conversion data
+      if (!productData[productId].dailyData[dateKey]) {
+        productData[productId].dailyData[dateKey] = 0;
+      }
+      productData[productId].dailyData[dateKey] += conversions;
+      
+      // Update totals
+      productData[productId].totalConversions += conversions;
+      productData[productId].totalValue += parseFloat(row['metrics.conversions_value'] || 0);
+      
+      const costMicros = parseFloat(row['metrics.cost_micros'] || 0);
+      productData[productId].totalCost += costMicros / 1000000;
+      productData[productId].totalClicks += parseInt(row['metrics.clicks'] || 0);
+      productData[productId].totalImpressions += parseInt(row['metrics.impressions'] || 0);
+    }
+    
+    console.log(`Collected ${rowCount} rows for ${Object.keys(productData).length} products`);
+    
+  } catch (error) {
+    console.error('Query error:', error);
+    throw error;
+  }
+  
+  return productData;
+}
+
+/**
+ * Perform Poisson distribution analysis on the conversion data
+ */
+function performPoissonAnalysis(productData) {
+  console.log('Performing Poisson analysis...');
+  
+  const results = [];
+  let stats = {
+    totalProducts: Object.keys(productData).length,
+    analyzed: 0,
+    skippedLowConv: 0,
+    poissonLike: 0,
+    buyRecs: 0
+  };
+  
+  // Generate all dates in period
+  const endDate = new Date();
+  const startDate = new Date();
+  startDate.setDate(endDate.getDate() - DAYS_TO_ANALYZE);
+  
+  const allDates = [];
+  let currentDate = new Date(startDate);
+  while (currentDate <= endDate) {
+    const dateStr = Utilities.formatDate(currentDate, AdsApp.currentAccount().getTimeZone(), 'yyyyMMdd');
+    allDates.push(dateStr);
+    currentDate.setDate(currentDate.getDate() + 1);
+  }
+  
+  console.log(`Analyzing over ${allDates.length} days`);
+  
+  // Process each product
+  for (const productId in productData) {
+    const product = productData[productId];
+    
+    if (product.totalConversions < MIN_TOTAL_CONVERSIONS) {
+      stats.skippedLowConv++;
+      continue;
+    }
+    
+    // Build complete daily data
+    const dailyConversions = [];
+    let daysWithData = 0;
+    
+    allDates.forEach(date => {
+      const conversionsOnDate = product.dailyData[date] || 0;
+      dailyConversions.push(conversionsOnDate);
+      if (conversionsOnDate > 0) {
+        daysWithData++;
+      }
+    });
+    
+    stats.analyzed++;
+    
+    // Calculate statistics
+    const mean = dailyConversions.reduce((a, b) => a + b, 0) / dailyConversions.length;
+    const variance = dailyConversions.reduce((sum, x) => sum + Math.pow(x - mean, 2), 0) / dailyConversions.length;
+    const stdDev = Math.sqrt(variance);
+    
+    const varianceToMeanRatio = mean > 0 ? variance / mean : 0;
+    const coefficientOfVariation = mean > 0 ? stdDev / mean : 0;
+    
+    const isPoissonLike = varianceToMeanRatio >= POISSON_RATIO_MIN && 
+                         varianceToMeanRatio <= POISSON_RATIO_MAX &&
+                         coefficientOfVariation < 1.5;
+    
+    if (isPoissonLike) stats.poissonLike++;
+    
+    // Performance metrics
+    const avgCPA = product.totalConversions > 0 ? product.totalCost / product.totalConversions : 0;
+    const conversionRate = product.totalClicks > 0 ? (product.totalConversions / product.totalClicks) * 100 : 0;
+    const avgConversionValue = product.totalConversions > 0 ? product.totalValue / product.totalConversions : 0;
+    const roas = product.totalCost > 0 ? product.totalValue / product.totalCost : 0;
+    
+    // Determine recommendation
+    let recommendation = 'Monitor';
+    let score = 0;
+    
+    if (isPoissonLike) {
+      if (mean >= THRESHOLDS.STRONG_BUY) {
+        recommendation = 'Strong Buy - Consistent High Performer';
+        score = 5;
+      } else if (mean >= THRESHOLDS.MEDIUM_BUY) {
+        recommendation = 'Buy - Consistent Medium Performer';
+        score = 4;
+      } else if (mean >= THRESHOLDS.LOW_BUY) {
+        recommendation = 'Buy - Consistent Low Volume';
+        score = 3;
+      }
+    } else if (varianceToMeanRatio < POISSON_RATIO_MIN && mean >= THRESHOLDS.ULTRA_CONSISTENT) {
+      recommendation = 'Buy - Ultra Consistent';
+      score = 4;
+    } else if (varianceToMeanRatio > POISSON_RATIO_MAX && mean >= THRESHOLDS.VOLATILE_HIGH) {
+      recommendation = 'Cautious Buy - High Volume but Volatile';
+      score = 2;
+    } else if (mean < THRESHOLDS.REMOVE) {
+      recommendation = 'Consider Removing - Very Low Volume';
+      score = 0;
+    }
+    
+    if (recommendation.includes('Buy')) stats.buyRecs++;
+    
+    results.push({
+      productId: productId,
+      productTitle: product.productTitle,
+      campaignName: product.campaignName,
+      daysWithData: daysWithData,
+      totalDays: allDates.length,
+      totalConversions: product.totalConversions,
+      avgDailyConversions: mean,
+      monthlyProjection: mean * 30,
+      variance: variance,
+      stdDev: stdDev,
+      minDaily: Math.min(...dailyConversions),
+      maxDaily: Math.max(...dailyConversions),
+      varianceToMeanRatio: varianceToMeanRatio,
+      coefficientOfVariation: coefficientOfVariation,
+      isPoissonLike: isPoissonLike,
+      totalValue: product.totalValue,
+      totalCost: product.totalCost,
+      avgCPA: avgCPA,
+      conversionRate: conversionRate,
+      avgConversionValue: avgConversionValue,
+      roas: roas,
+      recommendation: recommendation,
+      recommendationScore: score
+    });
+  }
+  
+  // Sort by total conversions
+  results.sort((a, b) => b.totalConversions - a.totalConversions);
+  
+  console.log('\nAnalysis Summary:');
+  console.log(`Total products: ${stats.totalProducts}`);
+  console.log(`Analyzed: ${stats.analyzed}`);
+  console.log(`Skipped (low conversions): ${stats.skippedLowConv}`);
+  console.log(`Poisson-like: ${stats.poissonLike}`);
+  console.log(`Buy recommendations: ${stats.buyRecs}`);
+  
+  results._stats = stats;
+  
+  return results;
+}
+
+/**
+ * Output results to Google Sheets
+ */
+function outputToGoogleSheets(spreadsheet, results) {
+  console.log('Writing results to Google Sheets...');
+  
+  // Extract and remove stats
+  const stats = results._stats;
+  delete results._stats;
+  
+  const timestamp = new Date();
+  
+  // Create sheets
+  const summarySheet = getOrCreateSheet(spreadsheet, 'Summary');
+  const analysisSheet = getOrCreateSheet(spreadsheet, 'Poisson Analysis');
+  const recommendationsSheet = getOrCreateSheet(spreadsheet, 'Buy Recommendations');
+  const configSheet = getOrCreateSheet(spreadsheet, 'Configuration');
+  
+  // Write sheets
+  writeSummarySheet(summarySheet, results, stats, timestamp);
+  writeAnalysisSheet(analysisSheet, results);
+  writeRecommendationsSheet(recommendationsSheet, results.filter(r => r.recommendation.includes('Buy')));
+  writeConfigSheet(configSheet);
+  
+  console.log('All sheets written successfully!');
+}
+
+/**
+ * Write summary with statistics
+ */
+function writeSummarySheet(sheet, results, stats, timestamp) {
+  sheet.clear();
+  
+  sheet.getRange(1, 1).setValue('Poisson Distribution Analysis Summary');
+  sheet.getRange(2, 1).setValue('Last Updated:');
+  sheet.getRange(2, 2).setValue(timestamp);
+  
+  const buyRecs = results.filter(r => r.recommendation.includes('Buy'));
+  const totalConv = results.reduce((sum, r) => sum + r.totalConversions, 0);
+  const totalValue = results.reduce((sum, r) => sum + r.totalValue, 0);
+  
+  // Calculate average days with data
+  const avgDaysWithData = results.length > 0 
+    ? results.reduce((sum, r) => sum + r.daysWithData, 0) / results.length
+    : 0;
+  
+  const summaryData = [
+    ['Metric', 'Value', 'Notes'],
+    ['', '', ''],
+    ['Data Collection', '', ''],
+    ['Total Products Found', stats.totalProducts, 'Products with conversions'],
+    ['Products Analyzed', stats.analyzed, `Min ${MIN_TOTAL_CONVERSIONS} conversions required`],
+    ['Products Skipped', stats.skippedLowConv, 'Below minimum conversions'],
+    ['Average Days with Data', avgDaysWithData.toFixed(1), 'Days where product had conversions'],
+    ['', '', ''],
+    ['Analysis Results', '', ''],
+    ['Poisson-like Products', stats.poissonLike, `Var/Mean ratio ${POISSON_RATIO_MIN}-${POISSON_RATIO_MAX}`],
+    ['Buy Recommendations', buyRecs.length, 'All buy categories'],
+    ['Total Conversions', totalConv.toFixed(0), `Over ${DAYS_TO_ANALYZE} days`],
+    ['Total Value', `$${totalValue.toFixed(2)}`, ''],
+    ['', '', ''],
+    ['Calculation Method', '', ''],
+    ['Analysis Period', `${DAYS_TO_ANALYZE} days`, 'All days included'],
+    ['Daily Averages', 'Total Conv ÷ 30', 'Missing days = 0 conversions']
+  ];
+  
+  sheet.getRange(4, 1, summaryData.length, 3).setValues(summaryData);
+  
+  // Format
+  sheet.getRange(1, 1).setFontSize(14).setFontWeight('bold');
+  sheet.getRange(4, 1, 1, 3).setFontWeight('bold').setBackground('#f0f0f0');
+  sheet.getRange(6, 1).setFontWeight('bold').setBackground('#e8e8e8');
+  sheet.getRange(11, 1).setFontWeight('bold').setBackground('#e8e8e8');
+  sheet.getRange(17, 1).setFontWeight('bold').setBackground('#e8e8e8');
+  
+  sheet.setColumnWidth(1, 200);
+  sheet.setColumnWidth(2, 150);
+  sheet.setColumnWidth(3, 250);
+}
+
+/**
+ * Write detailed analysis
+ */
+function writeAnalysisSheet(sheet, results) {
+  sheet.clear();
+  
+  const headers = [
+    'Product ID',
+    'Product Title',
+    'Campaign',
+    'Days w/Data',
+    'Total Conv',
+    'Daily Avg',
+    'Monthly Proj',
+    'Variance',
+    'Var/Mean',
+    'CV',
+    'Poisson?',
+    'Total Value',
+    'ROAS',
+    'CPA',
+    'Recommendation',
+    'Score'
+  ];
+  
+  sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+  
+  if (results.length === 0) {
+    sheet.getRange(2, 1).setValue('No products found meeting criteria.');
+    return;
+  }
+  
+  const data = results.map(r => [
+    r.productId,
+    r.productTitle,
+    r.campaignName || 'N/A',
+    r.daysWithData,
+    r.totalConversions.toFixed(2),
+    r.avgDailyConversions.toFixed(4),
+    r.monthlyProjection.toFixed(1),
+    r.variance.toFixed(4),
+    r.varianceToMeanRatio.toFixed(3),
+    r.coefficientOfVariation.toFixed(3),
+    r.isPoissonLike ? 'YES' : 'NO',
+    `$${r.totalValue.toFixed(2)}`,
+    r.roas.toFixed(2),
+    `$${r.avgCPA.toFixed(2)}`,
+    r.recommendation,
+    r.recommendationScore
+  ]);
+  
+  sheet.getRange(2, 1, data.length, headers.length).setValues(data);
+  
+  // Format
+  sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold').setBackground('#4285f4').setFontColor('white');
+  sheet.setFrozenRows(1);
+  
+  // Auto-resize
+  for (let i = 1; i <= headers.length; i++) {
+    sheet.autoResizeColumn(i);
+  }
+}
+
+/**
+ * Write buy recommendations
+ */
+function writeRecommendationsSheet(sheet, recommendations) {
+  sheet.clear();
+  
+  sheet.getRange(1, 1).setValue('Buy Recommendations - Poisson Analysis');
+  sheet.getRange(2, 1).setValue(`Found ${recommendations.length} buy recommendations`);
+  
+  const headers = [
+    'Rank',
+    'Product ID',
+    'Product Title',
+    'Recommendation',
+    'Total Conv',
+    'Daily Avg',
+    'Monthly Proj',
+    'Days w/Data',
+    'Var/Mean',
+    'ROAS',
+    'Action'
+  ];
+  
+  sheet.getRange(4, 1, 1, headers.length).setValues([headers]);
+  
+  if (recommendations.length === 0) {
+    sheet.getRange(5, 1).setValue('No buy recommendations found.');
+    sheet.getRange(6, 1).setValue('Try lowering MIN_TOTAL_CONVERSIONS in the script configuration.');
+    return;
+  }
+  
+  // Sort by score then conversions
+  recommendations.sort((a, b) => {
+    if (b.recommendationScore !== a.recommendationScore) {
+      return b.recommendationScore - a.recommendationScore;
+    }
+    return b.totalConversions - a.totalConversions;
+  });
+  
+  const data = recommendations.map((r, index) => [
+    index + 1,
+    r.productId,
+    r.productTitle,
+    r.recommendation,
+    r.totalConversions.toFixed(1),
+    r.avgDailyConversions.toFixed(4),
+    r.monthlyProjection.toFixed(1),
+    r.daysWithData,
+    r.varianceToMeanRatio.toFixed(2),
+    r.roas.toFixed(2),
+    'Review & Increase Budget'
+  ]);
+  
+  sheet.getRange(5, 1, data.length, headers.length).setValues(data);
+  
+  // Format
+  sheet.getRange(1, 1).setFontSize(14).setFontWeight('bold');
+  sheet.getRange(4, 1, 1, headers.length).setFontWeight('bold').setBackground('#4285f4').setFontColor('white');
+  
+  // Color code by recommendation type
+  for (let i = 0; i < data.length; i++) {
+    const row = i + 5;
+    const rec = data[i][3];
+    
+    let color = '#ffffff';
+    if (rec.includes('Strong Buy')) color = '#d4edda';
+    else if (rec.includes('Ultra Consistent')) color = '#cce5ff';
+    else if (rec.includes('Medium')) color = '#e8f4fd';
+    else if (rec.includes('Low Volume')) color = '#f0f8ff';
+    else if (rec.includes('Cautious')) color = '#fff3cd';
+    
+    sheet.getRange(row, 1, 1, headers.length).setBackground(color);
+  }
+  
+  sheet.setFrozenRows(4);
+  
+  // Auto-resize
+  for (let i = 1; i <= headers.length; i++) {
+    sheet.autoResizeColumn(i);
+  }
+}
+
+/**
+ * Write configuration for reference
+ */
+function writeConfigSheet(sheet) {
+  sheet.clear();
+  
+  sheet.getRange(1, 1).setValue('Configuration & Thresholds');
+  
+  const config = [
+    ['Setting', 'Value', 'Description'],
+    ['', '', ''],
+    ['Analysis Settings', '', ''],
+    ['Days to Analyze', DAYS_TO_ANALYZE, 'Number of days in analysis period'],
+    ['Min Total Conversions', MIN_TOTAL_CONVERSIONS, 'Minimum conversions to be analyzed'],
+    ['', '', ''],
+    ['Poisson Distribution Parameters', '', ''],
+    ['Variance/Mean Min', POISSON_RATIO_MIN, 'Lower bound for Poisson classification'],
+    ['Variance/Mean Max', POISSON_RATIO_MAX, 'Upper bound for Poisson classification'],
+    ['Coefficient of Variation Max', 1.5, 'Maximum CV for Poisson classification'],
+    ['', '', ''],
+    ['Recommendation Thresholds (Daily Avg)', 'Value', 'Monthly Equivalent'],
+    ['Strong Buy (Poisson)', THRESHOLDS.STRONG_BUY, (THRESHOLDS.STRONG_BUY * 30).toFixed(1)],
+    ['Medium Buy (Poisson)', THRESHOLDS.MEDIUM_BUY, (THRESHOLDS.MEDIUM_BUY * 30).toFixed(1)],
+    ['Low Volume Buy (Poisson)', THRESHOLDS.LOW_BUY, (THRESHOLDS.LOW_BUY * 30).toFixed(1)],
+    ['Ultra Consistent Min', THRESHOLDS.ULTRA_CONSISTENT, (THRESHOLDS.ULTRA_CONSISTENT * 30).toFixed(1)],
+    ['Volatile High Volume', THRESHOLDS.VOLATILE_HIGH, (THRESHOLDS.VOLATILE_HIGH * 30).toFixed(1)],
+    ['Consider Removing', THRESHOLDS.REMOVE, (THRESHOLDS.REMOVE * 30).toFixed(1)],
+    ['', '', ''],
+    ['Notes', '', ''],
+    ['Daily averages calculated as:', 'Total conversions ÷ 30 days', ''],
+    ['Missing days counted as:', '0 conversions', ''],
+    ['Poisson distribution indicates:', 'Random but steady conversion pattern', '']
+  ];
+  
+  sheet.getRange(3, 1, config.length, 3).setValues(config);
+  
+  // Format
+  sheet.getRange(1, 1).setFontSize(14).setFontWeight('bold');
+  sheet.getRange(3, 1, 1, 3).setFontWeight('bold').setBackground('#f0f0f0');
+  sheet.getRange(5, 1).setFontWeight('bold');
+  sheet.getRange(9, 1).setFontWeight('bold');
+  sheet.getRange(14, 1).setFontWeight('bold');
+  sheet.getRange(21, 1).setFontWeight('bold');
+  
+  sheet.setColumnWidth(1, 220);
+  sheet.setColumnWidth(2, 120);
+  sheet.setColumnWidth(3, 250);
+}
+
+/**
+ * Helper function to get or create a sheet
+ */
+function getOrCreateSheet(spreadsheet, sheetName) {
+  let sheet = spreadsheet.getSheetByName(sheetName);
+  if (!sheet) {
+    sheet = spreadsheet.insertSheet(sheetName);
+  }
+  return sheet;
+}
